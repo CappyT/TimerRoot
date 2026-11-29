@@ -2222,6 +2222,41 @@ pass F11.
   `conf_defaults()` instead of demanding every field be written out), but
   there is no vmlinux to cross-check their symbols against, so their F2/F3
   rows remain unverified.
+- Every Samsung kernel with a 6.1+ banner (17 of the 22 in the workspace) now
+  has a boot-tested QEMU shim; see "Samsung 6.1+ QEMU boot coverage" below.
+  F7–F11 still have to be run against them.
+
+### Samsung 6.1+ QEMU boot coverage (2026-11-29)
+
+All 22 Samsung Images in the port tree were reconverted with
+`vmlinux-to-elf` and booted in `qemu-system-aarch64`. Of the 17 with a 6.1+
+banner, one (S26 FE `abogkiS741BXXS3AZK1`) boots unmodified; the other 16 need
+a shim derived from their own symbols. The factory Images stay byte-identical
+(all 22 re-checked against `manifest.json`), and the bootable copies sit next
+to their reconverted ELFs in the port tree, outside this repo.
+
+The patch ladder is now five levels. Levels 1–4 are the previously documented
+`_uh_call` → success, the two RKP `blr x8` allocator sites →
+`bl early_pgtable_alloc`, `kdp_enable = 0` and skipping the DEFEX signed-rules
+gate. **Level 5 is new:** the 6.1 Snapdragon builds keep a separate
+hypervisor-owned vfsmount at `struct mount + 0x160`, whose fields the
+hypervisor fills through `_uh_call` ids `0x8300_0211` (owner back-pointer at
+`+0x40`), `0213` (`mnt_root`@0, `mnt_sb`@8), `0215` (`mnt_flags`@0x10) and
+`0220` (`mnt_userns`@0x18). With those calls no-oped the object stays zeroed
+and the boot dies in `vfs_create_mount` on the first `mnt_sb` load — the same
+class of fault the 5.10/5.15 shims already emulated, but here the object is a
+separate slab allocation rather than an inline one. Each helper is a thin
+wrapper around the call, so replacing its `bl` with the equivalent store fixes
+it without touching the arguments or epilogue.
+
+Not every level is needed, and the minimum is per build: the Exynos 6.1
+Images boot with level 4 alone, the Exynos 6.12 Images with level 3, and the
+6.6 family with 1–4. The minimising driver boots the full set once, then
+drops levels greedily while the kernel still reaches userspace, so a saved
+shim carries only what its build requires. The per-image table, the
+reproduction commands and the level-5 layout notes live outside this repo
+(port tree); `SKILL.md` §9 and `docs/porting.md` step 5 carry the general
+rules.
 
 ## 6.1.172 — Pixels 6a-10a, November 2026 (CP4A.261105.040)
 

@@ -390,11 +390,36 @@ scripts/derive_conf.py \
   --output conf/<banner>.conf
 ```
 
+For Samsung, pass `--samsung` and the exact device identity.  The script emits
+`release_prefix`, `samsung_mode`, the pinned manager package and
+`defex_creds_hash`; it cross-checks the named `creds_fast_hash` symbol against
+the direct pid-indexed table in `get_task_creds` and refuses a mismatch:
+
+```sh
+scripts/derive_conf.py \
+  --image Image --vendor-boot vendor_boot.img.lz4 \
+  --samsung --device "Galaxy S24 FE" --device-model SM-S721B \
+  --android-release 17 --slab-order 1
+```
+
+`--image` accepts a raw Image, gzip/LZ4 kernel, or Android `boot.img`;
+`--boot-img` is an explicit alternative.  `--vmlinux` may be omitted and is
+reconstructed with `vmlinux-to-elf` in `--workdir`.  Compressed
+`vendor_boot.img.lz4` is unpacked before looking for
+`android_arch_task_struct_size`; an unreadable supplied vendor image is an
+error, never a silent zero extension.
+
+Older Samsung kernels without BTF can still be investigated with
+`--inspect-samsung`.  It prints the banner, page size, allocation sites,
+kallsyms and DEFEX address, then reports that full conf derivation needs the
+legacy layout checked by hand.  It does not write a profile.
+
 What it derives, and from where:
 
 | Value | Source |
 |---|---|
-| `release` | the `Linux version` banner inside the Image — the only string `uname -r` will match |
+| `release` / Samsung `release_prefix` | the full `Linux version` banner inside the Image; Samsung uses the full banner as a boundary-checked prefix |
+| `defex_creds_hash` | kallsyms `creds_fast_hash`, cross-checked against the `adrp` + `add` + `pid << 3` lookup in `get_task_creds` |
 | `page_size`, `page_shift`, `linear_min`/`linear_max` | `file Image`; the direct-map window is `0xffff...` on 16K/64K and `0xffffff...` on 4K |
 | `ksu_kmi` | inferred from the banner (`-android16-` + `6.12`) |
 | `timer_site` | the `bl kmem_cache_alloc[_noprof]` in `alloc_posix_timer`/`do_timer_create` whose `x0` was built from `posix_timers_cache`, skipping the alloc-tag twin |
@@ -404,7 +429,7 @@ What it derives, and from where:
 | `task_alloc_bytes` | BTF `sizeof(task_struct)` + `android_arch_task_struct_size` from `vendor_boot.img` (not rounded — the exploit's scanner matches the exact request) |
 | `pcp_free` | `1` on 5.10/5.15/6.1; let the QEMU run decide on 6.6+ |
 
-Four things it deliberately does **not** guess:
+Things it deliberately does **not** guess:
 
 - **`slab_order`/`slab_size`.** SLUB derives the order from the device's
   possible-CPU count, so it is a hardware fact. The script emits a placeholder
@@ -415,6 +440,10 @@ Four things it deliberately does **not** guess:
   (`0x1440 + 0x310 = 0x1750`).
 - **F1.** Whether the Image still calls `posix_cpu_timers_exit()` before
   `exit_itimers()` decides if the port exists at all.
+- **Samsung identity and DEFEX.** The script does not shorten the banner or
+  guess `creds_hash + 0x40000`; it uses the recovered table address and fails
+  if the symbol and disassembly disagree.  Pass `--device-model` when sibling
+  models share a banner so the app cannot select the wrong profile.
 - **The device run.** Everything up to F6 is static.
 
 If a symbol, a call site or a BTF struct is missing, the script exits non-zero
@@ -702,6 +731,36 @@ Some Samsung kernels call the phone's Knox hypervisor and will not boot in QEMU.
 For those, boot a **throwaway patched copy** (a "shim") that neutralises those
 calls — but never derive a single constant from the shim.
 
+The shim is a ladder, not a fixed patch set; apply only the steps a build
+actually needs and re-boot after each:
+
+1. `_uh_call`: `hvc #0`/`smc #0` → `mov x0,xzr` — every hypervisor call
+   reports success instead of trapping.
+2. `__create_pgd_mapping`: both `blr x8` → `bl early_pgtable_alloc` — the RKP
+   read-only page-table allocator is a hypervisor function pointer.
+3. `start_kernel`: the `mov w8,#1` that stores `kdp_enable` → `#0` — takes the
+   stock `get_cred()`/`copy_creds()` path instead of `prepare_ro_creds()`.
+4. `defex_load_rules`: skip `do_load_rules` — the signed rules file cannot
+   validate without the hypervisor, and failing it panics.
+5. **KDP vfsmount fills — 6.1 Snapdragon only.** Those builds keep a separate
+   hypervisor-owned vfsmount at `struct mount + 0x160` whose fields are written
+   by `_uh_call` ids `0x8300_0211` (owner back-pointer at `+0x40`), `0213`
+   (`mnt_root`@0, `mnt_sb`@8), `0215` (`mnt_flags`@0x10) and `0220`
+   (`mnt_userns`@0x18). With the calls turned into no-ops the object stays
+   zeroed, so `vfs_create_mount`'s first `mnt_sb` load faults and `mntget`/
+   `mntput` follow the null back-pointer. Replace each thin helper's
+   `bl _uh_call` with the equivalent store; the helper prologues already leave
+   the values in `x2`/`x3`/`x4`, so one or two words per helper suffice. The
+   Exynos 6.1 and every 6.6/6.12 build have no split object and need no
+   level 5.
+
+Patch sites are re-derived per Image from the reconstructed ELF's symbols and
+disassembly, never hardcoded, and a mismatch against the expected original word
+is a hard abort. Some builds need only a subset — the Exynos 6.1 Images boot
+with level 4 alone, the Exynos 6.12 Images with level 3, and the S26
+Snapdragon builds with 1+3+4 — so try the full set once, then drop levels
+greedily while the kernel still reaches userspace.
+
 ---
 
 ## Step 6 — Prove it on the device
@@ -760,6 +819,12 @@ Samsung profiles live in `conf/samsung/` and need a few extra fields:
 - `defex_creds_hash` (from kallsyms) lets the chain clear Samsung's per-pid
   credential table;
 - `samsung_package` pins the manager to the `samsung-v*` KernelSU build.
+
+Generate these with `derive_conf.py --samsung`; use `--device-model` and
+`--android-release` for models whose numeric banner is shared.  The script
+recovers `creds_fast_hash` from kallsyms and verifies it against
+`get_task_creds`.  For BTF-less legacy Images, `--inspect-samsung` reports the
+same DEFEX/site/symbol evidence without writing an unsafe partial profile.
 
 The endgame is a five-plant chain (DEFEX hash → fake cred → SELinux state →
 uid/euid repair → init-domain switch). Misses are expected and must be

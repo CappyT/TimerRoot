@@ -1,7 +1,7 @@
 ---
 name: timerroot-kernel-port
 description: Port the TimerRoot exploit (CVE-2026-98260, POSIX CPU timer UAF) to a new arm64 Android/GKI kernel. Re-derive the per-build constants from the factory vmlinux (kallsyms + BTF), write a conf/ profile, validate it statically, then prove it in QEMU and on the device. Use when asked to port, retarget, add a profile for, or re-derive TimerRoot for another kernel build.
-version: 4.2
+version: 4.3
 applies_to: [arm64]
 reference_impl: MVN123123123123123/TimerRoot, p7a/timer_p7a.c
 ---
@@ -212,7 +212,7 @@ same port — `verify_payloads.py` does exactly that. Only the **full** OTA
 | `unpack_bootimg`, `extract-vmlinux` / LZ4 unwrap | `boot.img` → kernel → raw `Image`/vmlinux |
 | `vmlinux-to-elf` | kallsyms ELF when `nm` on the bare vmlinux comes up short |
 | `derive.py`, `sitecheck.py`, `blobsim2.py`, `evidence.py` | step 2 |
-| `scripts/derive_conf.py` | step 2 end-to-end from `Image` + BTF + `vendor_boot` (in-repo; fails closed) |
+| `scripts/derive_conf.py` | step 2 end-to-end from raw/compressed `Image` or `boot.img` + BTF + raw/compressed `vendor_boot`; `--samsung` derives and cross-checks DEFEX, `--inspect-samsung` works without BTF (in-repo; fails closed) |
 | `validate_conf.py` | step 4 |
 
 Keep `init_boot.img` too on Android 13+; init moved there. For an access audit,
@@ -277,7 +277,9 @@ a directory argument silently produced the same value as a kernel with no
 extension. It now reads the key out of the directory as well and prints
 `[!] android_arch_task_struct_size not in … — pass the vendor_boot.img`
 instead of a silent zero. Treat that warning as a hard stop: re-derive with
-the `.img` before writing the conf.
+the `.img` before writing the conf. Samsung's `vendor_boot.img.lz4` is
+decompressed automatically; a supplied image that cannot be unpacked is now a
+derivation error, not a zero extension.
 
 Also grab, from the running device (these are runtime facts, allowed):
 
@@ -299,7 +301,12 @@ Five numbers per build; use `derive.py` / `sitecheck.py` and verify by
 disassembly, **by surrounding instruction sequence, never by symbol name
 alone**. `scripts/derive_conf.py` does all of step 2 mechanically and refuses
 to write a conf if a symbol, call site or BTF struct is missing — but it is a
-starting point, not the gate (§2.7 of `docs/porting.md`).
+starting point, not the gate (§2.7 of `docs/porting.md`). It accepts a raw or
+compressed Image/boot.img directly and reconstructs vmlinux with
+`vmlinux-to-elf` when `--vmlinux` is omitted. For Samsung, add `--samsung`;
+full derivation also emits the release prefix, manager pin and DEFEX table.
+`--inspect-samsung` prints the BTF-independent evidence for legacy kernels and
+never writes a partial conf.
 
 ### `timer_site` (F3)
 
@@ -655,12 +662,30 @@ endgame; profiles live in `conf/samsung/samsung-<device>-<release>.conf`.
   cross-match — pin the whole thing.
 - **`defex_creds_hash`** (required; the loader refuses a Samsung conf without
   it): Samsung keeps per-pid creds in a fast table indexed for
-  `pid <= 0x8000`. Derive it from kallsyms: `creds_hash + 0x40000` where
-  `creds_fast_hash` has no symbol of its own, or its own symbol where it
-  does. `get_task_creds` disassembly shows the indexing shape.
+  `pid <= 0x8000`. `derive_conf.py --samsung` takes the named
+  `creds_fast_hash` symbol when present and independently recovers the table
+  from `get_task_creds` (`cmp wPid, #0x8, lsl #12`, then
+  `adrp`+`add`+`add xTable, xTable, xPid, lsl #3`+`ldr`). If both sources exist
+  they must agree; if only disassembly exists, the recovered address is used.
+  Do not assume `creds_hash + 0x40000` without checking that shape.
 - **`samsung_package`** pins the manager (`me.weishu.kernelsu`,
   `versionName samsung-v*`); the loader refuses Samsung mode with any other
   package.
+
+```sh
+scripts/derive_conf.py --image Image --vendor-boot vendor_boot.img.lz4 \
+  --samsung --device "Galaxy S24 FE" --device-model SM-S721B \
+  --android-release 17 --slab-order 1
+```
+
+The generated `release_prefix` is the full factory banner. Pass
+`--device-model`/`--android-release` when multiple Exynos models share the
+numeric banner; otherwise the app has no identity gate to distinguish their
+different text layouts. For a BTF-less 5.10/5.15 Image, use
+`--inspect-samsung` to recover the DEFEX/site/symbol evidence, then derive the
+legacy struct layout by hand. Full derivation intentionally refuses to write a
+profile without BTF.
+
 - **Endgame**: `--samsung fake` runs the five-plant chain — `defex_hash`
   (clear `creds_fast_hash[pid]`) → `fake_cred` → `selinux_state` → uid/euid
   repair → init-domain switch. Per-plant bursts miss roughly half the time, so
@@ -674,12 +699,21 @@ endgame; profiles live in `conf/samsung/samsung-<device>-<release>.conf`.
   pinned, so all later stages run on `pool_b`. Releasing a zero-stage pool is
   safe; releasing the fake-cred pool would free `task->cred`.
 - **QEMU shims**: KDP/RKP/DEFEX call the phone's hypervisor. The shim (one
-  file, `mkshim.py`) patches `smc #0` → `mov x0,xzr` (uh_call success), the
-  two `blr x8` early-allocator sites → `bl early_pgtable_alloc`,
-  `kdp_enable = 0`, and skips the DEFEX signed-rules gate. The failure
-  ladder is documented in `PORT_LOG.md` — patch in that order. `rkp_init`
-  still runs and `[DEFEX] Normal mode` still logs; some Samsung Images boot
-  unmodified, so try that first.
+  file, `mkshim.py`) patches `smc #0`/`hvc #0` → `mov x0,xzr` (uh_call
+  success), the two `blr x8` early-allocator sites → `bl early_pgtable_alloc`,
+  `kdp_enable = 0`, and skips the DEFEX signed-rules gate. On the 6.1
+  Snapdragon builds it must also emulate the KDP vfsmount fills: those kernels
+  keep a *separate* hypervisor-owned vfsmount at `struct mount + 0x160` and
+  every field (`mnt_root`@0, `mnt_sb`@8, `mnt_flags`@0x10, `mnt_userns`@0x18,
+  owner back-pointer@0x40) is written by `_uh_call(0x8300_0211/0213/0215/
+  0220)`. With no hypervisor the object stays zeroed and `vfs_create_mount`'s
+  first `mnt_sb` dereference faults, so each helper's `bl _uh_call` has to
+  become the matching store. The failure ladder is documented in
+  `PORT_LOG.md` — patch in that order, and apply only the levels a build
+  actually needs (the Exynos 6.1 Images boot with the DEFEX skip alone; the
+  Exynos 6.12 Images with `kdp_enable = 0`; the 6.6 family with four levels).
+  `rkp_init` still runs and `[DEFEX] Normal mode` still logs; some Samsung
+  Images boot unmodified, so try that first.
 
 ---
 
