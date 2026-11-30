@@ -844,7 +844,13 @@ public class AutoRootService extends Service {
                     break;
                 }
                 if (stage.loaded) {
-                    String selinux = keepPermissive(active);
+                    String selinux;
+                    if (AutoRoot.keepPermissiveEnabled(this)) {
+                        selinux = keepPermissive(active);
+                    } else {
+                        selinux = "selinux=" + tail(readSelinuxQuietly(active))
+                                + " (keep permissive off)";
+                    }
                     log("KernelSU active: " + selinux);
                     log(tail(readLogQuietly(active)));
                     return "KernelSU active (" + selinux + ")";
@@ -933,6 +939,23 @@ public class AutoRootService extends Service {
         } catch (Throwable t) {
             return "";
         }
+    }
+
+    /**
+     * The current SELinux mode, taken from the service's own info() report so
+     * the log line after a KernelSU load is meaningful even when the user
+     * turned the permissive re-apply off.
+     */
+    private static String readSelinuxQuietly(IUserService active) {
+        try {
+            for (String line : active.info().split("\n")) {
+                if (line.startsWith("selinux=")) {
+                    return line.substring("selinux=".length()).trim();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "unknown";
     }
 
     /**

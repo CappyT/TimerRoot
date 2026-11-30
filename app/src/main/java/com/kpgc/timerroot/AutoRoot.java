@@ -78,6 +78,13 @@ final class AutoRoot {
     static final int SAMSUNG_AUTO = -1;
     /** Restart the Android userspace once KernelSU is loaded (modules apply). */
     static final String KEY_SOFT_RESTART = "soft_restart";
+    /**
+     * Re-apply `setenforce 0` from su after KernelSU late-loads. KernelSU's
+     * module init forces SELinux back to Enforcing about 0.4s after load,
+     * overwriting the exploit's own write; turning this off leaves whatever
+     * state the kernel and KernelSU settle on alone.
+     */
+    static final String KEY_KEEP_PERMISSIVE = "keep_permissive";
     /** Boot id for which the automatic soft restart was already triggered. */
     static final String KEY_SOFT_RESTART_BOOT = "soft_restart_boot";
     /** Boot id for which the post-restart resume already ran. */
@@ -503,6 +510,20 @@ final class AutoRoot {
 
     static void setSoftRestartEnabled(Context context, boolean enabled) {
         prefs(context).edit().putBoolean(KEY_SOFT_RESTART, enabled).commit();
+    }
+
+    /**
+     * True when SELinux should be switched back to permissive after KernelSU
+     * is loaded. Defaults to on: the exploit's own write is overwritten by
+     * KernelSU's module init, and a permissive kernel is what the shell-domain
+     * root and most root apps expect.
+     */
+    static boolean keepPermissiveEnabled(Context context) {
+        return prefs(context).getBoolean(KEY_KEEP_PERMISSIVE, true);
+    }
+
+    static void setKeepPermissiveEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_KEEP_PERMISSIVE, enabled).commit();
     }
 
     /**

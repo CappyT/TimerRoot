@@ -139,6 +139,7 @@ public class MainActivity extends Activity {
     private MaterialSwitch bootToggle;
     private MaterialSwitch softToggle;
     private MaterialSwitch updateToggle;
+    private MaterialSwitch permissiveToggle;
     private TextView updateStatus;
     private TextView updateBannerTitle;
     private TextView updateBannerDetail;
@@ -413,6 +414,21 @@ public class MainActivity extends Activity {
                 + "Install the channel once so later boots can reach Shizuku without "
                 + "Wi-Fi; unlocking is still required. Install channel needs an "
                 + "active root shell or KernelSU - get root first."));
+
+        addSection(body, "SELinux");
+        LinearLayout permissiveCard = card();
+        permissiveToggle = addToggleRow(permissiveCard, "Keep SELinux permissive",
+                "Re-apply setenforce 0 through su after KernelSU loads",
+                (b, on) -> applyKeepPermissive(on));
+        body.addView(permissiveCard);
+        body.addView(spacer(12));
+        body.addView(hintCard("KernelSU's module init forces SELinux back to "
+                + "Enforcing about half a second after it late-loads, which "
+                + "overwrites the exploit's own write. With this on, TimerRoot "
+                + "runs setenforce 0 through su and confirms it afterwards. "
+                + "Turn it off to leave the kernel at whatever state KernelSU "
+                + "settles on; the exploit's own permissive write still happens. "
+                + "Does not affect Samsung mode, which leaves SELinux to ksud."));
 
         addSection(body, "Boot screen");
         LinearLayout bootCard = card();
@@ -1747,7 +1763,12 @@ public class MainActivity extends Activity {
                 }
                 String selinux = "";
                 if (loaded) {
-                    selinux = service.keepPermissive();
+                    if (AutoRoot.keepPermissiveEnabled(this)) {
+                        selinux = service.keepPermissive();
+                    } else {
+                        selinux = "selinux left as KernelSU set it"
+                                + " (keep permissive off)";
+                    }
                     addLog("KernelSU loaded: " + selinux);
                     parseInfo(service.info());
                 }
@@ -1805,6 +1826,9 @@ public class MainActivity extends Activity {
         }
         if (softToggle != null) {
             setToggleState(softToggle, AutoRoot.softRestartEnabled(this));
+        }
+        if (permissiveToggle != null) {
+            setToggleState(permissiveToggle, AutoRoot.keepPermissiveEnabled(this));
         }
     }
 
@@ -1877,6 +1901,20 @@ public class MainActivity extends Activity {
                 .setPositiveButton("Restart Android", (d, w) -> softRestartNow())
                 .setNegativeButton("Cancel", null)
                 .show();
+    }
+
+    /**
+     * Stores the user's choice for the post-KernelSU SELinux re-apply. The
+     * exploit's own permissive write is unaffected; only the {@code setenforce
+     * 0} that TimerRoot repeats through su is skipped.
+     */
+    private void applyKeepPermissive(boolean enabled) {
+        AutoRoot.setKeepPermissiveEnabled(this, enabled);
+        updateAutoRootUi();
+        addLog("keep SELinux permissive " + (enabled ? "enabled" : "disabled"));
+        if (!enabled) {
+            toast("SELinux will stay at whatever state KernelSU sets");
+        }
     }
 
     private void applyBootUi(boolean enabled) {
