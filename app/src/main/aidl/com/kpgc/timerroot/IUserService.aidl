@@ -63,4 +63,19 @@ interface IUserService {
      * this is for the explicit "Prepare binary" action only.
      */
     String installForce(String apkPath) = 22;
+    /**
+     * Current installed binary as key=value lines: present, bytes, sha256 and
+     * the number of saved backups. The app uses the hash to avoid
+     * re-installing a byte-identical download and to compare against the
+     * stable release asset.
+     */
+    String binaryInfo() = 23;
+    /**
+     * The saved copies of previously installed binaries as JSON:
+     * {"present":bool,"bytes":n,"sha256":"...","backups":[{id,time,bytes,sha256}]}
+     * Newest first, at most ten.
+     */
+    String listBackups() = 24;
+    /** Restores one backup by the id returned from {@link #listBackups()}. */
+    String restoreBackup(String id) = 25;
 }

@@ -38,6 +38,9 @@ import com.google.android.material.button.MaterialButton;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.materialswitch.MaterialSwitch;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -146,6 +149,22 @@ public class MainActivity extends Activity {
     private LinearLayout updateBanner;
     private volatile int latestKnownCode;
     private boolean updateChecking;
+    /*
+     * Stable exploit-binary update reminder and the on-device backup list.
+     * Beta builds never run the network check (the workflow patches
+     * BinaryUpdateChecker.BINARY_UPDATE_CHECK to false).
+     */
+    private LinearLayout binaryBanner;
+    private TextView binaryBannerTitle;
+    private TextView binaryBannerDetail;
+    private TextView binaryUpdateStatus;
+    private TextView backupStatus;
+    private LinearLayout backupList;
+    private String installedBinarySha;
+    private String latestBinarySha;
+    private boolean binaryInfoKnown;
+    private int backupLoadGeneration;
+    private boolean restoringBackup;
     /** Guards switch state restores so programmatic setChecked() does not
      *  re-trigger the user-facing checked listener. */
     private boolean applyingSwitchState;
@@ -173,6 +192,7 @@ public class MainActivity extends Activity {
                 ui.post(action);
             }
             maybeAutoRefreshBeta();
+            loadBackups();
         }
 
         @Override
@@ -261,6 +281,14 @@ public class MainActivity extends Activity {
         updateBanner = buildUpdateBanner();
         updateBanner.setVisibility(View.GONE);
         body.addView(updateBanner);
+
+        binaryBanner = buildBinaryUpdateBanner();
+        binaryBanner.setVisibility(View.GONE);
+        LinearLayout.LayoutParams binaryBannerParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        binaryBannerParams.topMargin = dp(10);
+        body.addView(binaryBanner, binaryBannerParams);
 
         body.addView(spacer(20));
 
@@ -362,12 +390,26 @@ public class MainActivity extends Activity {
                 + "installs the copy bundled in the APK (replacing any newer "
                 + "download); Download fetches the latest build from GitHub. "
                 + "Install channel and auto-root keep the installed binary and "
-                + "only refresh the profiles."));
+                + "only refresh the profiles. The last 10 distinct binaries "
+                + "are kept on the device, so a bad update can be rolled back "
+                + "here."));
         exploit.addView(spacer(14));
         exploit.addView(buttonRow(
                 compactButton("Prepare binary", v -> prepare()),
                 compactButton("Download exploit", v -> downloadTimer())));
         body.addView(exploit);
+
+        addSection(body, "Binary backups");
+        LinearLayout backups = paddedCard();
+        backupStatus = bodyText("Connect Shizuku to read the saved binaries.");
+        backups.addView(backupStatus);
+        backups.addView(spacer(12));
+        backupList = new LinearLayout(this);
+        backupList.setOrientation(LinearLayout.VERTICAL);
+        backups.addView(backupList);
+        body.addView(backups);
+        body.addView(spacer(10));
+        body.addView(compactButton("Refresh backups", v -> loadBackups()));
 
         addSection(body, "Device mode");
         LinearLayout samsungCard = card();
@@ -471,8 +513,11 @@ public class MainActivity extends Activity {
         body.addView(updateCard);
         body.addView(spacer(10));
         updateStatus = bodyText("Not checked yet.");
+        binaryUpdateStatus = bodyText("Exploit binary: not checked yet.");
         LinearLayout statusCardUpdate = paddedCard();
         statusCardUpdate.addView(updateStatus);
+        statusCardUpdate.addView(spacer(8));
+        statusCardUpdate.addView(binaryUpdateStatus);
         body.addView(statusCardUpdate);
         body.addView(spacer(10));
         body.addView(buttonRow(
@@ -809,6 +854,70 @@ public class MainActivity extends Activity {
         return banner;
     }
 
+    /**
+     * Stable-only reminder that the published exploit binary differs from the
+     * installed one. It never installs by itself: the button starts the same
+     * Download exploit action the user would run from Settings.
+     */
+    private LinearLayout buildBinaryUpdateBanner() {
+        LinearLayout banner = new LinearLayout(this);
+        banner.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(cSurfaceContainerHigh);
+        bg.setCornerRadius(dp(20));
+        banner.setBackground(bg);
+        banner.setPadding(dp(18), dp(16), dp(18), dp(16));
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        binaryBannerTitle = new TextView(this);
+        binaryBannerTitle.setText("Exploit binary update available");
+        binaryBannerTitle.setTextColor(cOnSurface);
+        binaryBannerTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        binaryBannerTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        binaryBannerDetail = new TextView(this);
+        binaryBannerDetail.setText("");
+        binaryBannerDetail.setTextColor(cOnSurfaceVariant);
+        binaryBannerDetail.setAlpha(0.85f);
+        binaryBannerDetail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        binaryBannerDetail.setLineSpacing(dp(2), 1f);
+        LinearLayout.LayoutParams detailParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        detailParams.topMargin = dp(3);
+        texts.addView(binaryBannerTitle);
+        texts.addView(binaryBannerDetail, detailParams);
+        top.addView(texts, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView dismiss = new TextView(this);
+        dismiss.setText("Dismiss");
+        dismiss.setTextColor(cOnSecondaryContainer);
+        dismiss.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        dismiss.setTypeface(Typeface.DEFAULT_BOLD);
+        dismiss.setGravity(Gravity.CENTER);
+        dismiss.setPadding(dp(12), dp(8), dp(12), dp(8));
+        dismiss.setBackground(pressable(roundRect(cSurfaceContainerHigh, 14, 0)));
+        dismiss.setOnClickListener(v -> {
+            if (latestBinarySha != null) {
+                BinaryUpdateChecker.dismiss(this, latestBinarySha);
+            }
+            binaryBanner.setVisibility(View.GONE);
+        });
+        top.addView(dismiss, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        banner.addView(top);
+
+        banner.addView(spacer(14));
+        banner.addView(primaryButton("Update binary", v -> downloadTimer()));
+        return banner;
+    }
+
     private TextView bodyText(String text) {
         TextView view = new TextView(this);
         view.setText(text);
@@ -1089,6 +1198,80 @@ public class MainActivity extends Activity {
                 android.text.format.DateUtils.MINUTE_IN_MILLIS).toString();
         updateStatus.setText(capitalize(message) + ".\nLast checked " + when
                 + ". Installed " + versionName() + ".");
+        updateBinaryUpdateUi();
+    }
+
+    /**
+     * Paints the stable-binary reminder from the cached remote hash. The
+     * comparison is re-run against the installed binary each time, so a
+     * restore or download immediately clears or raises the banner without
+     * another network request.
+     */
+    private void updateBinaryUpdateUi() {
+        if (binaryBanner == null) {
+            return;
+        }
+        if (!binaryUpdateChecksEnabled()) {
+            binaryBanner.setVisibility(View.GONE);
+            if (binaryUpdateStatus != null) {
+                binaryUpdateStatus.setText("Exploit binary: stable update checks"
+                        + " are disabled in this build; the beta channel refreshes"
+                        + " the binary automatically.");
+            }
+            return;
+        }
+        String remote = BinaryUpdateChecker.cachedSha(this);
+        latestBinarySha = remote;
+        boolean differs = binaryInfoKnown && remote != null
+                && (installedBinarySha == null || installedBinarySha.isEmpty()
+                    || !remote.equalsIgnoreCase(installedBinarySha));
+        boolean update = differs
+                && !BinaryUpdateChecker.isDismissed(this, remote);
+        if (binaryBanner != null) {
+            if (update) {
+                showBinaryUpdateBanner(remote);
+            }
+            binaryBanner.setVisibility(update ? View.VISIBLE : View.GONE);
+        }
+        if (binaryUpdateStatus == null) {
+            return;
+        }
+        if (!binaryInfoKnown) {
+            binaryUpdateStatus.setText("Exploit binary: connect Shizuku to"
+                    + " compare the installed binary with the stable release.");
+        } else if (differs) {
+            binaryUpdateStatus.setText("Exploit binary update available: stable "
+                    + BinaryUpdateChecker.shortSha(remote) + " vs installed "
+                    + BinaryUpdateChecker.shortSha(installedBinarySha) + "."
+                    + (update ? "" : " Reminder dismissed."));
+        } else if (remote == null) {
+            String message = BinaryUpdateChecker.lastMessage(this);
+            binaryUpdateStatus.setText(message == null
+                    ? "Exploit binary: not checked yet."
+                    : capitalize(message) + ".");
+        } else {
+            binaryUpdateStatus.setText("Exploit binary up to date ("
+                    + BinaryUpdateChecker.shortSha(remote) + ").");
+        }
+    }
+
+    private void showBinaryUpdateBanner(String remote) {
+        if (binaryBannerTitle == null || binaryBannerDetail == null) {
+            return;
+        }
+        StringBuilder detail = new StringBuilder();
+        detail.append("Stable ").append(BinaryUpdateChecker.shortSha(remote))
+                .append(" · installed ")
+                .append(BinaryUpdateChecker.shortSha(installedBinarySha));
+        long published = BinaryUpdateChecker.cachedTime(this);
+        if (published > 0) {
+            String when = android.text.format.DateUtils.getRelativeTimeSpanString(
+                    published, System.currentTimeMillis(),
+                    android.text.format.DateUtils.DAY_IN_MILLIS).toString();
+            detail.append(" · published ").append(when);
+        }
+        binaryBannerTitle.setText("Exploit binary update available");
+        binaryBannerDetail.setText(detail.toString());
     }
 
     private void applyAutoUpdate(boolean enabled) {
@@ -1106,10 +1289,26 @@ public class MainActivity extends Activity {
      * changed, which is what makes the version comparison trustworthy.
      */
     private void maybeAutoCheckUpdates() {
-        if (!UpdateChecker.isAutoEnabled(this) || !UpdateChecker.isCheckDue(this)) {
+        if (!UpdateChecker.isAutoEnabled(this)) {
+            return;
+        }
+        boolean appDue = UpdateChecker.isCheckDue(this);
+        boolean binaryDue = binaryUpdateChecksEnabled()
+                && BinaryUpdateChecker.isCheckDue(this);
+        if (!appDue && !binaryDue) {
             return;
         }
         runUpdateCheck(false);
+    }
+
+    /**
+     * The stable binary reminder is for stable builds only. The beta build
+     * force-refreshes its own asset, and the workflow also patches the flag
+     * off; this second gate keeps a mispatched build from offering a
+     * downgrade to the stable asset.
+     */
+    private static boolean binaryUpdateChecksEnabled() {
+        return BinaryUpdateChecker.BINARY_UPDATE_CHECK && !AUTO_REFRESH_BETA;
     }
 
     /** The manual button: one at a time, with a toast telling it is running. */
@@ -1129,11 +1328,24 @@ public class MainActivity extends Activity {
         if (updateStatus != null && manual) {
             updateStatus.setText("Checking GitHub…");
         }
+        if (binaryUpdateStatus != null && manual
+                && binaryUpdateChecksEnabled()) {
+            binaryUpdateStatus.setText("Exploit binary: checking the stable release…");
+        }
+        final String installedBinary = installedBinarySha;
         new Thread(() -> {
             UpdateChecker.Result result = UpdateChecker.check(this);
+            BinaryUpdateChecker.Result binary = null;
+            if (binaryUpdateChecksEnabled()) {
+                binary = BinaryUpdateChecker.check(this, installedBinary);
+            }
+            final BinaryUpdateChecker.Result binaryResult = binary;
             ui.post(() -> {
                 updateChecking = false;
                 addLog("update check: " + result.message);
+                if (binaryResult != null) {
+                    addLog("binary update check: " + binaryResult.message);
+                }
                 applyUpdateResult(result, manual);
                 updateUpdateUi();
             });
@@ -1183,6 +1395,221 @@ public class MainActivity extends Activity {
             addLog("could not open the releases page: " + t);
             toast("No browser available");
         }
+    }
+
+    // ------------------------------------------------------- binary backups
+
+    /**
+     * Reads the installed binary identity and the rolling backup list from
+     * the shell service. Both are shell-owned files, so the app cannot list
+     * them directly. Blocking; runs off the UI thread.
+     */
+    private void loadBackups() {
+        if (backupStatus == null || backupList == null) {
+            return;
+        }
+        if (service == null) {
+            backupLoadGeneration++;
+            backupStatus.setText("Connect Shizuku to read the saved binaries.");
+            return;
+        }
+        final IUserService svc = service;
+        final int generation = ++backupLoadGeneration;
+        new Thread(() -> {
+            String info = null;
+            String list = null;
+            String error = null;
+            try {
+                info = svc.binaryInfo();
+            } catch (Throwable t) {
+                error = t.toString();
+            }
+            try {
+                list = svc.listBackups();
+            } catch (Throwable t) {
+                if (error == null) {
+                    error = t.toString();
+                }
+            }
+            final String infoJson = info;
+            final String listJson = list;
+            final String failure = error;
+            ui.post(() -> {
+                if (generation != backupLoadGeneration) {
+                    return;
+                }
+                applyBackupData(infoJson, listJson, failure);
+            });
+        }, "binary-backup-list").start();
+    }
+
+    private void applyBackupData(String infoJson, String listJson, String error) {
+        if (backupStatus == null || backupList == null) {
+            return;
+        }
+        if (error != null) {
+            backupStatus.setText("Could not read the binary backups: " + error);
+            return;
+        }
+        boolean present = false;
+        long bytes = 0;
+        String sha = null;
+        JSONArray backups = new JSONArray();
+        try {
+            if (infoJson != null && !infoJson.isEmpty()) {
+                JSONObject info = new JSONObject(infoJson);
+                present = info.optBoolean("present", false);
+                bytes = info.optLong("bytes", 0);
+                sha = info.optString("sha256", "");
+            }
+            if (listJson != null && !listJson.isEmpty()) {
+                JSONObject list = new JSONObject(listJson);
+                present = list.optBoolean("present", present);
+                if (list.has("bytes")) {
+                    bytes = list.optLong("bytes", bytes);
+                }
+                String listedSha = list.optString("sha256", "");
+                if (!listedSha.isEmpty()) {
+                    sha = listedSha;
+                }
+                JSONArray arr = list.optJSONArray("backups");
+                if (arr != null) {
+                    backups = arr;
+                }
+            }
+        } catch (Throwable t) {
+            backupStatus.setText("Could not parse the binary backups: " + t);
+            return;
+        }
+        if (sha != null && sha.isEmpty()) {
+            sha = null;
+        }
+        installedBinarySha = present ? sha : null;
+        binaryInfoKnown = true;
+
+        String count = backups.length() == 1 ? "1 saved copy"
+                : backups.length() + " saved copies";
+        if (present) {
+            backupStatus.setText("Installed " + formatBytes(bytes)
+                    + " · sha256 " + BinaryUpdateChecker.shortSha(sha)
+                    + " · " + count + ". A copy is saved before every binary"
+                    + " replacement; newest is first.");
+        } else {
+            backupStatus.setText("No binary is installed. " + count
+                    + " are still saved below.");
+        }
+
+        backupList.removeAllViews();
+        if (backups.length() == 0) {
+            backupList.addView(bodyText("No backups yet. This list fills when"
+                    + " a binary is replaced by a download or a new APK."));
+        }
+        for (int i = 0; i < backups.length(); i++) {
+            JSONObject item = backups.optJSONObject(i);
+            if (item == null) {
+                continue;
+            }
+            final String id = item.optString("id", "");
+            if (id.isEmpty()) {
+                continue;
+            }
+            long time = item.optLong("time", 0);
+            long size = item.optLong("bytes", 0);
+            String itemSha = item.optString("sha256", "");
+            final String label = backupTimeLabel(time) + " · "
+                    + formatBytes(size) + "\nsha256 "
+                    + BinaryUpdateChecker.shortSha(itemSha);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(12), dp(10), dp(12), dp(10));
+            row.setBackground(roundRect(cSurfaceContainerLow, 14, 0));
+            TextView text = bodyText(label);
+            text.setTextColor(cOnSurface);
+            row.addView(text, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(compactButton("Restore",
+                    v -> confirmRestoreBackup(id, label)));
+            backupList.addView(row);
+            backupList.addView(spacer(8));
+        }
+        updateBinaryUpdateUi();
+    }
+
+    private void confirmRestoreBackup(String id, String label) {
+        if (restoringBackup) {
+            toast("A restore is already running");
+            return;
+        }
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("Restore this binary?")
+                .setMessage("Installs the saved copy:\n\n" + label
+                        + "\n\nThe current /data/local/tmp/timer is saved first,"
+                        + " so this switch is reversible. Kernel profiles are not"
+                        + " changed. A parked exploit process keeps running until"
+                        + " the next reboot.")
+                .setPositiveButton("Restore", (d, w) -> restoreBackup(id))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void restoreBackup(String id) {
+        if (service == null) {
+            toast("Bind the service first");
+            return;
+        }
+        if (restoringBackup) {
+            return;
+        }
+        final IUserService svc = service;
+        restoringBackup = true;
+        addLog("restoring binary backup " + id);
+        new Thread(() -> {
+            String result;
+            boolean ok = false;
+            try {
+                result = svc.restoreBackup(id);
+                ok = result != null && result.startsWith("restored");
+                if (ok) {
+                    String target = svc.run("target");
+                    addLog(target.trim());
+                    if (!target.contains(TIMER_TARGET)) {
+                        ok = false;
+                        addLog("restored binary rejected for this kernel");
+                    }
+                }
+            } catch (Throwable t) {
+                result = "restore failed: " + t;
+            }
+            final String message = result;
+            final boolean restored = ok;
+            ui.post(() -> {
+                restoringBackup = false;
+                addLog(message);
+                toast(restored ? "Binary restored" : message);
+                refreshDetails();
+                loadBackups();
+            });
+        }, "binary-restore").start();
+    }
+
+    private static String formatBytes(long bytes) {
+        if (bytes >= 1024L * 1024L) {
+            return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
+        }
+        if (bytes >= 1024L) {
+            return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        }
+        return bytes + " B";
+    }
+
+    private static String backupTimeLabel(long millis) {
+        if (millis <= 0) {
+            return "Saved copy";
+        }
+        return new SimpleDateFormat("MMM d, HH:mm", Locale.US)
+                .format(new Date(millis));
     }
 
     // ------------------------------------------------------------- state
@@ -1392,6 +1819,7 @@ public class MainActivity extends Activity {
                 ui.post(() -> {
                     toast(result);
                     refreshDetails();
+                    loadBackups();
                 });
             } catch (Throwable t) {
                 addLog("prepare failed: " + t);
@@ -1434,6 +1862,7 @@ public class MainActivity extends Activity {
                 addLog(result.message);
                 autoRefreshRunning = false;
                 refreshDetails();
+                loadBackups();
             });
         }, "beta-binary-refresh").start();
     }
@@ -1504,6 +1933,7 @@ public class MainActivity extends Activity {
                     downloading = false;
                     toast(good ? "Exploit installed" : message);
                     refreshDetails();
+                    loadBackups();
                 });
             } catch (Throwable t) {
                 addLog("download failed: " + t);

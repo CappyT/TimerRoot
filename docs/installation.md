@@ -79,12 +79,35 @@ as it speaks this app's protocol, so a binary fetched with **Download exploit**
 is never replaced by an older copy bundled in the APK. Press **Prepare
 binary** explicitly to go back to the bundled build.
 
+### Binary backups and rollback
+
+Before any install replaces `/data/local/tmp/timer`, the copy being replaced
+is saved under `/data/local/tmp/timer-backups`. The ten newest distinct
+binaries are kept. Byte-identical copies are never stored twice, so repeatedly
+downloading the same build cannot push the other saved copies out.
+
+**Settings -> Binary backups** lists the saved copies with their save time,
+size and SHA-256. **Restore** installs one of them; the current binary is
+saved first, so even a restore can be undone. Restored copies are verified for
+the app protocol and target marker before they are installed. Profiles are not
+changed by a restore.
+
+**Stable builds only**: the daily update check also compares the installed
+binary with the stable release's `timer` asset. When they differ, Home shows a
+**Exploit binary update available** reminder and the Settings update card says
+so. The check only reads the asset hash (downloads it only when GitHub gives
+no digest); it never installs anything or touches the backup list. Dismissing
+the reminder hides it for that exact asset.
+
 **Beta builds only** (`beta-test` channel): the app re-downloads the rolling
 `beta/timer` asset and force-installs it once per app process start, and again
 before each auto-root boot run. This exists because a stale protocol-3 binary
 can otherwise survive an APK update indefinitely. The refresh is silent and
 best effort: a failed download leaves the current binary in place and is
-recorded in the app log and the device debug log. Stable builds keep the
+recorded in the app log and the device debug log. A refresh whose downloaded
+hash matches the installed binary is skipped before it can replace anything
+or consume a backup slot. Beta builds do not run the stable binary reminder,
+because their binary always follows the beta asset. Stable builds keep the
 "newer download wins" behaviour above.
 
 A binary whose target check fails is rejected before anything touches the
@@ -230,7 +253,11 @@ auto-root/restart decisions. **Copy** puts the buffer on the clipboard;
 - **Prepare binary** — install the copy bundled in the APK, replacing whatever
   is at `/data/local/tmp/timer`.
 - **Download exploit** — fetch the latest release binary and install it with
-  the confs.
+  the confs. A byte-identical download is left in place instead of replacing
+  the installed copy.
+- **Binary backups** — the ten newest distinct replaced binaries, with their
+  time, size and SHA-256. **Restore** switches back to one of them and saves
+  the current binary first.
 
 **Device mode**
 
@@ -269,10 +296,15 @@ auto-root/restart decisions. **Copy** puts the buffer on the clipboard;
 
 **Updates**
 
-- **Check for updates** — check GitHub at most once a day.
+- **Check for updates** — check GitHub at most once a day for the app and, on
+  stable builds, the exploit binary.
 - **Check now** — check immediately.
 - **Open releases** — open the releases page. The app never installs an APK
   by itself.
+- **Exploit binary update reminder** — stable builds only. Home shows a banner
+  when the installed binary's hash differs from the stable `timer` asset; the
+  button runs the normal **Download exploit** action. Beta builds skip this
+  because they refresh the beta asset automatically.
 
 ## Auto-root
 
@@ -413,6 +445,7 @@ the `TIMER_SAMSUNG=1` marker instead of passing `--samsung` to an old build.
 | Card stays **Not connected** | Shizuku stopped or permission denied | Start Shizuku, then **Shizuku** / **Check & grant access** and allow access |
 | App refuses to run / no profile | No `conf/` matches `uname -r` and page size | Check `uname -r`, `getconf PAGESIZE`; add a profile (see [Supported devices](supported-devices.md), [SKILL.md](../SKILL.md)) |
 | **Prepare binary** does nothing useful | APK has no bundled `assets/timer` | Use **Download exploit**, or build the binary and rebuild the app |
+| A new binary broke the exploit | The update changed behaviour or targets the wrong build | **Settings -> Binary backups**, then **Restore** a copy that worked |
 | `rejected: ... not built for this kernel` | Installed binary or profile does not match | Install the correct binary/profile again; do not bypass the target check |
 | `OLD_APP_DETECTED app_protocol=0 required=3` | App is older than the binary | Update the app and install the exploit again |
 | `installed timer is too old for this app` | Old binary survived an app update | Press **Download exploit** (or **Prepare**) again |

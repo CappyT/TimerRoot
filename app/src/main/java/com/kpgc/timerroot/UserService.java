@@ -6,6 +6,9 @@ import android.system.OsConstants;
 import android.text.TextUtils;
 import android.util.Log;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -17,8 +20,11 @@ import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.BufferedWriter;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -57,6 +63,18 @@ public class UserService extends IUserService.Stub {
     private static final String WORK_DIR = "/data/local/tmp/w";
     private static final String KSUD = WORK_DIR + "/ksud";
     private static final String SU_CMD = "/data/local/tmp/timer-root-cmd.sh";
+    /**
+     * Rolling store of previously installed binaries. Every replacement first
+     * snapshots the copy being replaced, so a faulty update can be undone
+     * without a PC. Byte-identical copies are never duplicated, and only the
+     * newest {@link #MAX_BACKUPS} distinct binaries are kept.
+     */
+    private static final String BACKUP_DIR = "/data/local/tmp/timer-backups";
+    private static final int MAX_BACKUPS = 10;
+    private static final String BACKUP_PREFIX = "timer-";
+    private static final String BACKUP_SUFFIX = ".bin";
+    /** Literal the binary embeds in read-only data; also the recovered target. */
+    private static final String TIMER_TARGET = "target=lynx";
     /** Literal the Samsung-capable binary embeds in read-only data. */
     private static final String SAMSUNG_MARKER = "TIMER_SAMSUNG=1";
     /**
@@ -225,6 +243,10 @@ public class UserService extends IUserService.Stub {
                         out.write(buf, 0, n);
                     }
                 }
+                // Keep the copy being replaced before it is gone. Install is
+                // idempotent when the content is identical, so the snapshot
+                // helper skips duplicates.
+                snapshotCurrent("bundled install");
                 // The old binary may still be mapped by a parked process; rename
                 // over it instead of writing in place (ETXTBSY).
                 Process move = Runtime.getRuntime().exec(new String[]{"/system/bin/sh",
@@ -385,6 +407,21 @@ public class UserService extends IUserService.Stub {
                     out.write(buf, 0, n);
                 }
             }
+            /*
+             * A repeated download (or a beta refresh against an unchanged
+             * asset) must not churn the backup list or replace a working
+             * binary. Compare the bytes first and keep the installed copy.
+             */
+            String nextSha = sha256Hex(new File(tmp));
+            String currentSha = sha256Hex(new File(BIN));
+            if (nextSha != null && nextSha.equals(currentSha)) {
+                //noinspection ResultOfMethodCallIgnored
+                new File(tmp).delete();
+                return "installed " + new File(BIN).length() + " bytes"
+                        + " unchanged (sha256 " + nextSha + ", uid="
+                        + android.system.Os.getuid() + ")";
+            }
+            snapshotCurrent("downloaded install");
             Process move = Runtime.getRuntime().exec(new String[]{"/system/bin/sh",
                     "-c", "chmod 755 " + tmp + " && mv -f " + tmp + " " + BIN
                             + " && sync"});
@@ -400,6 +437,284 @@ public class UserService extends IUserService.Stub {
                     + android.system.Os.getuid() + ")";
         } catch (Throwable t) {
             return "install failed: " + t;
+        }
+    }
+
+    /** Current binary identity, for the app's smart update checks. */
+    @Override
+    public String binaryInfo() {
+        JSONObject root = new JSONObject();
+        try {
+            File bin = new File(BIN);
+            root.put("present", bin.isFile());
+            if (bin.isFile()) {
+                root.put("bytes", bin.length());
+                String sha = sha256Hex(bin);
+                if (sha != null) {
+                    root.put("sha256", sha);
+                }
+            }
+            root.put("backups", backupFiles().length);
+        } catch (Throwable t) {
+            return "{\"error\":\"" + t + "\"}";
+        }
+        return root.toString();
+    }
+
+    /** Saved binaries, newest first, as JSON for the Settings list. */
+    @Override
+    public String listBackups() {
+        JSONObject root = new JSONObject();
+        try {
+            File bin = new File(BIN);
+            root.put("present", bin.isFile());
+            if (bin.isFile()) {
+                root.put("bytes", bin.length());
+                String sha = sha256Hex(bin);
+                if (sha != null) {
+                    root.put("sha256", sha);
+                }
+            }
+            JSONArray arr = new JSONArray();
+            for (File f : backupFiles()) {
+                JSONObject item = new JSONObject();
+                String sha = backupSha(f);
+                item.put("id", f.getName());
+                item.put("time", backupTime(f));
+                item.put("bytes", f.length());
+                if (sha != null) {
+                    item.put("sha256", sha);
+                }
+                arr.put(item);
+            }
+            root.put("backups", arr);
+        } catch (Throwable t) {
+            return "{\"error\":\"" + t + "\"}";
+        }
+        return root.toString();
+    }
+
+    /**
+     * Installs one saved binary. The current copy is snapshotted first, so
+     * restoring is itself reversible. A backup is only accepted when it
+     * speaks this app's protocol and targets this exploit; in Samsung mode it
+     * must also carry the Samsung endgame marker.
+     */
+    @Override
+    public String restoreBackup(String id) {
+        File backup = null;
+        if (id != null) {
+            for (File f : backupFiles()) {
+                if (f.getName().equals(id)) {
+                    backup = f;
+                    break;
+                }
+            }
+        }
+        if (backup == null || !backup.isFile()) {
+            return "restore failed: unknown backup";
+        }
+        if (!fileHasMarker(backup, "TIMER_PROTOCOL=" + APP_PROTOCOL)) {
+            return "restore failed: backup does not speak protocol " + APP_PROTOCOL;
+        }
+        if (!fileHasMarker(backup, TIMER_TARGET)) {
+            return "restore failed: backup does not target this exploit";
+        }
+        if (samsungMode() && !fileHasMarker(backup, SAMSUNG_MARKER)) {
+            return "restore failed: backup has no Samsung support";
+        }
+        String tmp = BIN + ".new";
+        try {
+            try (InputStream in = new FileInputStream(backup);
+                 FileOutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
+            }
+            snapshotCurrent("before restore");
+            Process move = Runtime.getRuntime().exec(new String[]{"/system/bin/sh",
+                    "-c", "chmod 755 " + tmp + " && mv -f " + tmp + " " + BIN
+                            + " && sync"});
+            int rc = move.waitFor();
+            if (rc != 0) {
+                return "restore failed: mv rc=" + rc;
+            }
+            binaryProtocol = -1;
+            binarySamsung = -1;
+            binaryProbeError = false;
+            String sha = backupSha(backup);
+            return "restored " + new File(BIN).length() + " bytes sha256 "
+                    + sha + " from " + backup.getName()
+                    + " (uid=" + Os.getuid() + ")";
+        } catch (Throwable t) {
+            //noinspection ResultOfMethodCallIgnored
+            new File(tmp).delete();
+            return "restore failed: " + t;
+        }
+    }
+
+    /**
+     * Copies {@link #BIN} into the rolling backup store. Skipped when the
+     * exact binary is already saved, so repeated installs of one build cannot
+     * push the other saved copies out of the ten slots.
+     */
+    private static void snapshotCurrent(String reason) {
+        try {
+            File bin = new File(BIN);
+            if (!bin.isFile()) {
+                return;
+            }
+            String sha = sha256Hex(bin);
+            if (sha == null) {
+                return;
+            }
+            for (File saved : backupFiles()) {
+                if (sha.equals(backupSha(saved))) {
+                    Log.i(TAG, "binary backup already holds sha256 " + sha
+                            + " (" + reason + ")");
+                    return;
+                }
+            }
+            File dir = new File(BACKUP_DIR);
+            if (!dir.isDirectory() && !dir.mkdirs()) {
+                Log.w(TAG, "cannot create " + BACKUP_DIR);
+                return;
+            }
+            long stamp = System.currentTimeMillis();
+            File dest;
+            do {
+                String name = String.format(Locale.US, "%s%013d-%s%s",
+                        BACKUP_PREFIX, stamp, sha, BACKUP_SUFFIX);
+                dest = new File(dir, name);
+                stamp++;
+            } while (dest.exists());
+            File tmp = new File(dest.getPath() + ".part");
+            try (InputStream in = new FileInputStream(bin);
+                 FileOutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
+            }
+            Os.chmod(tmp.getAbsolutePath(), 0755);
+            Os.rename(tmp.getAbsolutePath(), dest.getAbsolutePath());
+            Log.i(TAG, "saved binary backup " + dest.getName() + " (" + reason + ")");
+            pruneBackups();
+        } catch (Throwable t) {
+            Log.w(TAG, "binary backup failed: " + t);
+        }
+    }
+
+    private static void pruneBackups() {
+        File[] files = backupFiles();
+        for (int i = MAX_BACKUPS; i < files.length; i++) {
+            if (files[i].delete()) {
+                Log.i(TAG, "removed old binary backup " + files[i].getName());
+            }
+        }
+    }
+
+    /** Saved binaries, newest first. */
+    private static File[] backupFiles() {
+        File dir = new File(BACKUP_DIR);
+        File[] files = dir.listFiles((d, name) -> name.startsWith(BACKUP_PREFIX)
+                && name.endsWith(BACKUP_SUFFIX));
+        if (files == null || files.length == 0) {
+            return new File[0];
+        }
+        ArrayList<File> out = new ArrayList<>();
+        for (File f : files) {
+            if (f.isFile() && backupSha(f) != null) {
+                out.add(f);
+            }
+        }
+        File[] sorted = out.toArray(new File[0]);
+        Arrays.sort(sorted, (a, b) -> b.getName().compareTo(a.getName()));
+        return sorted;
+    }
+
+    /** Full sha256 encoded in a backup name, or null for a foreign file. */
+    private static String backupSha(File file) {
+        String name = file.getName();
+        if (!name.startsWith(BACKUP_PREFIX) || !name.endsWith(BACKUP_SUFFIX)) {
+            return null;
+        }
+        String core = name.substring(BACKUP_PREFIX.length(),
+                name.length() - BACKUP_SUFFIX.length());
+        int dash = core.indexOf('-');
+        if (dash <= 0 || core.length() - dash - 1 != 64) {
+            return null;
+        }
+        String sha = core.substring(dash + 1).toLowerCase(Locale.US);
+        for (int i = 0; i < sha.length(); i++) {
+            char c = sha.charAt(i);
+            if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) {
+                return null;
+            }
+        }
+        return sha;
+    }
+
+    private static long backupTime(File file) {
+        String name = file.getName();
+        if (name.startsWith(BACKUP_PREFIX)) {
+            String core = name.substring(BACKUP_PREFIX.length());
+            int dash = core.indexOf('-');
+            if (dash > 0) {
+                try {
+                    return Long.parseLong(core.substring(0, dash));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return file.lastModified();
+    }
+
+    /** Streams a file looking for a literal ASCII marker. */
+    private static boolean fileHasMarker(File file, String marker) {
+        byte[] want = marker.getBytes(StandardCharsets.US_ASCII);
+        try (InputStream in = new FileInputStream(file)) {
+            byte[] buf = new byte[1 << 16];
+            int keep = Math.max(0, want.length - 1);
+            int carry = 0;
+            int n;
+            while ((n = in.read(buf, carry, buf.length - carry)) > 0) {
+                int len = carry + n;
+                if (indexOf(buf, len, want) >= 0) {
+                    return true;
+                }
+                carry = Math.min(keep, len);
+                System.arraycopy(buf, len - carry, buf, 0, carry);
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static String sha256Hex(File file) {
+        if (file == null || !file.isFile()) {
+            return null;
+        }
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            try (InputStream in = new FileInputStream(file)) {
+                byte[] buf = new byte[1 << 16];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    digest.update(buf, 0, n);
+                }
+            }
+            StringBuilder sb = new StringBuilder(64);
+            for (byte b : digest.digest()) {
+                sb.append(String.format(Locale.US, "%02x", b & 0xff));
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            Log.w(TAG, "cannot hash " + file + ": " + t);
+            return null;
         }
     }
 

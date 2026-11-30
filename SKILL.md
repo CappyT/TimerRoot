@@ -628,9 +628,13 @@ Without `--conf`, or with a lower protocol, it refuses with
 with a current marker can survive an APK update in the shell service; the
 beta channel force-refreshes the rolling asset for that reason — when a fix
 "does not appear" on device, compare the staged binary's SHA-256 with the
-built asset before debugging the profile. The app also writes a shell-uid
-device spec to `/data/local/tmp/timer-debug.log` before each run (see
-`DeviceProbe.java`); attach it with `timer_last.log` for a failed port.
+built asset before debugging the profile. Stable builds keep the ten newest
+distinct replaced binaries in `/data/local/tmp/timer-backups`; **Settings ->
+Binary backups -> Restore** rolls back to one and snapshots the current binary
+first. The stable update check only reminds about a newer published binary
+and never installs it; beta builds skip that check. The app also writes a
+shell-uid device spec to `/data/local/tmp/timer-debug.log` before each run
+(see `DeviceProbe.java`); attach it with `timer_last.log` for a failed port.
 
 - **F10/F11** re-run `leak`/verify on the device, then **F11** `timer shell`
   → root shell. From `adb shell` (uid 2000) the verify child reports
@@ -786,7 +790,7 @@ Grep the log; each line maps to one cause.
 | `[!] slab geometry mismatch: conf order=… slabinfo order=…` | SLUB chose a different order than the conf | calibration used the slabinfo geometry; record the finding and, if it is stable, write the real `slab_order`/`slab_size` into the conf |
 | `victim offset … is not a multiple of timer_alloc` | `slab_size` is not the kernel's real slab size, so the object sits in the other half of the block | trust `[+] slab geometry confirmed by slabinfo`; if the conf and slabinfo disagree, fix the conf |
 | `slabinfo unreadable; address periodicity says order=…` | shell lacks DAC permission/supplementary `log`, or SELinux denies `proc_slabinfo` (the kernel normally creates the file `0400`) | the order was derived from timer addresses; audit the complete access chain and confirm the derived order matches the conf |
-| `OLD_APP_DETECTED` / `TIMER_PROTOCOL=3` | app/binary protocol mismatch, or binary started without `--conf` | update app / refresh binary; pass `--conf … --protocol 3` |
+| `OLD_APP_DETECTED` / `TIMER_PROTOCOL=3` | app/binary protocol mismatch, or binary started without `--conf` | update app / refresh binary; pass `--conf … --protocol 3`; if a new binary broke it, restore the last working one under **Settings -> Binary backups** |
 | `resuid=0/0/0` in QEMU | harness ran as root, so F11 proved nothing | drop to uid 2000 with `runhigh` and re-run |
 | `FAIL(no-report)` while the transcript shows `cred writes landed` + `ROOT_SHELL_OK` | the gate still wants `euid=0`, but a uid-only plant wakes with `euid=2000` | fix `gate_verify()` to accept `uid=0 euid=0` or `euid=2000` and require `resuid=0/0/…` |
 | F7 passes for a profile whose Image is not the one booted | the gate only checked `target=lynx`, a constant the binary prints for every profile | also compare `kernel=`/`pagesize=` against the conf (current `gate_target()`) |
@@ -872,7 +876,8 @@ of record.
 11. **Never qualify F11 from a root QEMU run** — drop to uid 2000 first; a
     child that starts as root proves nothing.
 12. **Never trust a stale binary** — check `TIMER_PROTOCOL=3` and the built
-    asset's hash before blaming a profile for a missing fix.
+    asset's hash before blaming a profile for a missing fix; **Binary
+    backups** restores the last binary that worked without a PC.
 13. **Read `CONFIG_POSIX_CPU_TIMERS_TASK_WORK` before deriving anything.** If
     it is absent, F11 cannot land on that kernel: stop at F10 and mark the
     release *unsupported by configuration* instead of deriving further or

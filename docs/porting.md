@@ -789,9 +789,12 @@ command in `AGENTS.md`. The app accepts only binaries carrying
 passes `--conf <profile> --protocol 3`. The shell service can keep an older
 binary across an APK update, so the beta channel force-refreshes the rolling
 asset — if a fix appears not to take effect, compare the staged binary's hash
-with the built one before touching the profile. The app also writes a
-shell-uid device spec to `/data/local/tmp/timer-debug.log` before each run;
-attach it with `timer_last.log` when reporting a failure.
+with the built one before touching the profile. Stable builds also keep the
+ten newest distinct replaced binaries in `/data/local/tmp/timer-backups`;
+**Settings -> Binary backups -> Restore** switches back to one without a PC,
+and a restore saves the current binary first. The app also writes a shell-uid
+device spec to `/data/local/tmp/timer-debug.log` before each run; attach it
+with `timer_last.log` when reporting a failure.
 
 Then, on the device:
 
@@ -851,7 +854,8 @@ use the throwaway shim described in Step 5.
 11. **Never qualify F11 from a root QEMU run** — drop to uid 2000 first; a
     child that starts as root proves nothing.
 12. **Never trust a stale binary** — check `TIMER_PROTOCOL=3` and the built
-    asset's hash before blaming a profile for a missing fix.
+    asset's hash before blaming a profile for a missing fix, and use
+    **Binary backups** to return to the last binary that worked.
 13. **Never widen the `timer_site` match to make a device calibrate.** The
     captured address is the slide anchor; a profile whose site is off writes
     the endgame to the wrong kernel address. Port the image instead.
