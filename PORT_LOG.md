@@ -2355,6 +2355,88 @@ Two follow-ups from the same sweep, recorded in
 - The Pixel 11 series ships `6.12.81-…-gf5369e7496cb-ab16467452-4k` in this
   release (all four, byte-identical); ported below with its 16K sibling.
 
+## 6.1.172 — Pixel 7a (lynx), December 2026 (CP4A.261205.008.B2)
+
+### `6.1.172-android14-11-g685790ab5382-ab16614533` (4K)
+
+The December monthly keeps the 6.1.172 branch base `3fc92ed75e44` and adds
+three `net/` cherry-picks on top of the November commit `8d0115b07367`:
+`xfrm6: clear dst.dev on error …`, `af_unix: Give up GC if MSG_PEEK
+intervened.`, `ipv6: rpl: reserve mac_len headroom …`. The tree diff touches
+5 files, all under `net/` and `include/net/`. CVE-2026-98260 is still open:
+`fs/exec.c` is byte-identical between the two commits.
+
+F1–F11 pass. F12–F16 are **pending**: the connected lynx still runs
+`CP4A.261105.040.A1` with a locked bootloader.
+
+The QEMU pass used a rebuilt harness (`port/qemu/` in the session workspace,
+`/tmp/opencode/qemu/` at run time): a static NDK
+`init` that mounts proc/sysfs/devtmpfs/tracefs, sets `/proc/slabinfo` 0444 and
+tracefs world-writable, raises `RLIMIT_NOFILE`, drops to **uid 2000** and execs
+the shipped `p7a/timer_p7a` (sha256 `cdd1e51e…`) against the factory `Image`.
+One gate per boot, with `slub_min_order=1 android_arch_task_struct_size=784`
+on the command line so the guest matches the phone's slab geometry and vendor
+extension. The guest reports `cannot pin to cpu 2` because the VM has two CPUs;
+the binary traces cpu 0 instead, which is a harness detail, not a profile one.
+
+- **F1** `lynx` factory image `lynx-cp4a.261205.008.b2-factory-af7f74a7.zip`,
+  4K pages. `begin_new_exec` @ `0xffffffc0083a76c0`:
+  `unshare_files` → `dma_buf_begin_new_exec` → `set_mm_exe_file` →
+  `exec_mmap` → **`posix_cpu_timers_exit`** (`0xffffffc0083aa8`) →
+  `exit_itimers` — vulnerable.
+- **F2** `boot.img`
+  `sha256 d84532140023ed3dce7d8657f86ddb9a8a3a363d770e55a9fa858768c5319943`;
+  LZ4-legacy payload
+  `e39438eecfa4a2afdf83167101fa203d229660889519ac3828f9f339195f42e1`;
+  raw `Image` `3e6c9d95468aa60f1067a5f8f9ba6f406f22797b778b2de27c60bd9cda5d7388`,
+  34,126,848 bytes; 102 925 kallsyms symbols; BTF present (5 670 198 bytes,
+  `sha256 88151bff31ca5d99b63d5cae25844fa219ff52a873d64134ea8136f0587e3674`).
+  `vendor_boot.img`
+  `sha256 a96e1983cfe3d34fdde598d858aeab40bf71c06a38aef09f93558e2a74d2ac3d`,
+  its command line sets `android_arch_task_struct_size=784`.
+- **F3** `timer_site = 0xffffffc008192f9c`: `do_timer_create`
+  @ `0xffffffc008192ef4`, `bl kmem_cache_alloc` @ `…2f98` with `x0` from
+  `[0xffffffc00a2500a0]` = `posix_timers_cache`.
+  `copy_process_low21 = 0xaba1c`: `dup_task_struct` @ `0xffffffc0080ab9c8`,
+  `bl kmem_cache_alloc_node` @ `…aba18` with `x0` from
+  `[0xffffffc00a227a18]` = `task_struct_cachep`. Both identical to the
+  November build, as expected from a net-only delta.
+- **F4** `init_posix_timers`: `kmem_cache_create(0x108, 0, 0x4040000)` →
+  `timer_alloc = 0x108`, `timer_node_off = 0x78`. `cred_init`
+  @ `0xffffffc009c0f504`: `kmem_cache_create("cred_jar", 0xb0, 0,
+  0x4042000)` → `cred_req = 0xb0`, `cred_alloc = 0xc0`. BTF: `cred` `0xb0`
+  (4-byte `usage`, uid `0x4`, euid `0x14`, caps `0x28`, security `0x78`,
+  user `0x80`, user_ns `0x88`, ucounts `0x90`, group `0x98`);
+  `task_struct` `0x12c0`, cred `0x838`; `k_itimer` `0x108`.
+  `task_alloc_bytes = 0x12c0 + 0x310 = 0x15d0` — the vendor extension is set
+  by this release's firmware, so the conf states the exact request.
+- **F5** `selinux_state 0xffffffc00a27c848`, `panic_on_warn
+  0xffffffc00a02ac0c`, `root_user 0xffffffc00a0505c0`, `init_user_ns
+  0xffffffc00a050330`, `init_ucounts 0xffffffc00a051e48`, `init_groups
+  0xffffffc00a0518e0`. LSM registry `capability, selinux, safesetid,
+  integrity`, only selinux carries a 24-byte cred blob, and
+  `CONFIG_SECURITY_LANDLOCK` is not set → `selinux_blob_off = 0x0`.
+- **F6** `derive_conf.py` and the shipped `p7a/timer_p7a` agree on every
+  constant. `target` prints `pagesize=4096`, the right banner and
+  `timer_site=0xffffffc008192f9c`, exit 0; `selfcheck` 0 failures (worst
+  case spills by `0x30` into the retry path); the November banner is refused
+  with `conf release mismatch`.
+- **F7** `target` in QEMU: `kernel=6.1.172-android14-11-g685790ab5382-ab16614533`,
+  `pagesize=4096`, `timer_site=0xffffffc008192f9c`, exit 0.
+- **F8** `ids`: `page_alloc=263 page_free=261 pairs=1029`, no event id outside
+  1..1024, no `dmesg` noise.
+- **F9** `probe`: `recs=4096`, both page-base votes agree (`agree=1`), no
+  `victim index missing`; the timer is never armed.
+- **F10** `leak`: `slab geometry confirmed by slabinfo: order=1 size=0x2000
+  obj=264 per=31` — the kernel picks the profile's order, so `slab_order = 1`
+  is a fact and not a harness hint. Base vote `512/512`, credential found on
+  the first attempt.
+- **F11** default plant, run as uid 2000: first attempt, `burst hit=1 after
+  30ms`, `cred writes landed`, `[child] woke uid=0 euid=2000`,
+  `resuid=0/0/2000`, exit 0. The `posix_cpu_timer_del` warning in `dmesg` is
+  the expected stale-node delete.
+  Logs: `port/qemu/logs/f7-target.log` … `f11-plant.log`.
+
 ## 6.12.81 — Pixel 11 series, November 2026 (CP4A.261105.040.D1)
 
 ### `6.12.81-android16-6-gf5369e7496cb-ab16467452` (4K and 16K)
