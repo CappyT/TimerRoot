@@ -1882,9 +1882,26 @@ public class MainActivity extends Activity {
         updateAutoRootUi();
         addLog("selinux enforcing after root "
                 + (enabled ? "enabled" : "disabled"));
-        if (enabled) {
-            toast("SELinux goes back to enforcing after the next root run");
+        if (!enabled || service == null) {
+            return;
         }
+        /*
+         * A root that is already loaded never runs keepPermissive() again, so
+         * switching the setting on would otherwise do nothing until the next
+         * reboot. Apply it now through KernelSU's su as well.
+         */
+        new Thread(() -> {
+            try {
+                String state = service.execSu("setenforce 1; getenforce").trim();
+                addLog("selinux now: " + state);
+                ui.post(() -> {
+                    toast("SELinux: " + state);
+                    refreshDetails();
+                });
+            } catch (Throwable t) {
+                addLog("selinux switch failed: " + t);
+            }
+        }).start();
     }
 
     private void applySoftRestart(boolean enabled) {
