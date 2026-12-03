@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Adaptive-icon foreground: the glass and the hash, no background.
+    The 512-unit artwork is drawn on a 108dp canvas, so its 328-unit box
+    lands at 69dp, inside the 72dp safe zone the launcher keeps.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <path
+        android:fillColor="#0E2A1A"
+        android:pathData="M196,173 H316 C316,215 268,236 268,256 C268,276 316,297 316,339 H196 C196,297 244,276 244,256 C244,236 196,215 196,173 Z" />
+    <group>
+        <clip-path
+            android:pathData="M196,173 H316 C316,215 268,236 268,256 C268,276 316,297 316,339 H196 C196,297 244,276 244,256 C244,236 196,215 196,173 Z" />
+        <path
+            android:fillColor="#EAFBF0"
+            android:pathData="M190,212 H322 V262 H190 Z" />
+        <path
+            android:fillColor="#EAFBF0"
+            android:pathData="M186,345 Q256,262 326,345 Z" />
+        <path
+            android:fillColor="#EAFBF0"
+            android:pathData="M253,250 H259 V320 H253 Z" />
+    </group>
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#A6F2BC"
+        android:strokeWidth="9"
+        android:strokeLineJoin="round"
+        android:pathData="M196,173 H316 C316,215 268,236 268,256 C268,276 316,297 316,339 H196 C196,297 244,276 244,256 C244,236 196,215 196,173 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#2FD06B"
+        android:strokeWidth="34"
+        android:strokeLineCap="round"
+        android:pathData="M179,92 L133,420" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#2FD06B"
+        android:strokeWidth="34"
+        android:strokeLineCap="round"
+        android:pathData="M379,92 L333,420" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#2FD06B"
+        android:strokeWidth="34"
+        android:strokeLineCap="round"
+        android:pathData="M92,156 H420" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#2FD06B"
+        android:strokeWidth="34"
+        android:strokeLineCap="round"
+        android:pathData="M92,356 H420" />
+</vector>
