@@ -63,4 +63,10 @@ interface IUserService {
      * this is for the explicit "Prepare binary" action only.
      */
     String installForce(String apkPath) = 22;
+    /**
+     * Restores SELinux to enforcing once KernelSU is loaded. Passed over the
+     * binder for the same reason as {@link #setSamsungMode}: the shell user
+     * service cannot read the app's device-protected preferences.
+     */
+    void setSelinuxEnforcing(boolean enabled) = 23;
 }

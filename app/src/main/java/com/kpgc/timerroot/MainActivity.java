@@ -138,6 +138,7 @@ public class MainActivity extends Activity {
     private MaterialSwitch samsungToggle;
     private MaterialSwitch bootToggle;
     private MaterialSwitch softToggle;
+    private MaterialSwitch selinuxToggle;
     private MaterialSwitch updateToggle;
     private TextView updateStatus;
     private TextView updateBannerTitle;
@@ -385,6 +386,20 @@ public class MainActivity extends Activity {
                 + "different KernelSU manager is rejected. Turn it off to use "
                 + "the generic profile on a Samsung device, or on to try the "
                 + "Samsung chain elsewhere."));
+
+        addSection(body, "SELinux");
+        LinearLayout selinuxCard = card();
+        selinuxToggle = addToggleRow(selinuxCard, "Enforcing after root",
+                "Switch SELinux back on once KernelSU is loaded",
+                (b, on) -> applySelinuxEnforcing(on));
+        body.addView(selinuxCard);
+        body.addView(spacer(12));
+        body.addView(hintCard("The exploit needs permissive to plant the "
+                + "credential and to late-load KernelSU. With this on, the app "
+                + "runs `setenforce 1` as soon as the module answers, so the "
+                + "device does not stay permissive until the next reboot. Off "
+                + "keeps the previous end state. The setting applies to the "
+                + "next root run, not to one already finished."));
 
         addSection(body, "Auto-root");
         LinearLayout autoCard = card();
@@ -1806,6 +1821,9 @@ public class MainActivity extends Activity {
         if (softToggle != null) {
             setToggleState(softToggle, AutoRoot.softRestartEnabled(this));
         }
+        if (selinuxToggle != null) {
+            setToggleState(selinuxToggle, AutoRoot.selinuxEnforcingEnabled(this));
+        }
     }
 
     /** Pushes the effective mode to the bound shell service. */
@@ -1817,6 +1835,12 @@ public class MainActivity extends Activity {
             service.setSamsungMode(AutoRoot.isSamsungMode(this));
         } catch (Throwable t) {
             addLog("could not set Samsung mode: " + t);
+        }
+        try {
+            service.setSelinuxEnforcing(
+                    AutoRoot.selinuxEnforcingEnabled(this));
+        } catch (Throwable t) {
+            addLog("could not set SELinux enforcing: " + t);
         }
     }
 
@@ -1844,6 +1868,23 @@ public class MainActivity extends Activity {
         updateAutoRootUi();
         addLog("Samsung mode follows automatic detection: "
                 + (AutoRoot.isSamsungMode(this) ? "on" : "off"));
+    }
+
+    private void applySelinuxEnforcing(boolean enabled) {
+        AutoRoot.setSelinuxEnforcingEnabled(this, enabled);
+        if (service != null) {
+            try {
+                service.setSelinuxEnforcing(enabled);
+            } catch (Throwable t) {
+                addLog("could not set SELinux enforcing: " + t);
+            }
+        }
+        updateAutoRootUi();
+        addLog("selinux enforcing after root "
+                + (enabled ? "enabled" : "disabled"));
+        if (enabled) {
+            toast("SELinux goes back to enforcing after the next root run");
+        }
     }
 
     private void applySoftRestart(boolean enabled) {

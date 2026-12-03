@@ -70,6 +70,8 @@ public class UserService extends IUserService.Stub {
 
     /** Set by the app through {@link #setSamsungMode(boolean)}. */
     private static volatile int samsungOverride = -1;
+    /** -1 = the app has not pushed a choice yet, 0 = keep permissive. */
+    private static volatile int selinuxEnforcingOverride = -1;
     private static android.content.Context serviceContext;
 
     private Process rootProcess;
@@ -115,6 +117,12 @@ public class UserService extends IUserService.Stub {
     public void setSamsungMode(boolean enabled) {
         samsungOverride = enabled ? 1 : 0;
         Log.i(TAG, "samsung mode=" + enabled);
+    }
+
+    @Override
+    public void setSelinuxEnforcing(boolean enabled) {
+        selinuxEnforcingOverride = enabled ? 1 : 0;
+        Log.i(TAG, "selinux enforcing after root=" + enabled);
     }
 
     private boolean samsungMode() {
@@ -1285,10 +1293,27 @@ public class UserService extends IUserService.Stub {
             state = execOutTimeout("getenforce", 5000).trim();
             diag("attempt=" + (i + 1) + " enforce=" + state);
             if (state.equals("Permissive")) {
-                return "selinux=" + state + " (after " + (i + 1) + "s)";
+                settled = "selinux=" + state + " (after " + (i + 1) + "s)";
+                break;
             }
         }
-        return "selinux=" + state;
+        if (selinuxEnforcingOverride <= 0) {
+            return settled != null ? settled : "selinux=" + state;
+        }
+        for (int i = 0; i < 5; i++) {
+            execCodeTimeout("/system/bin/su -c 'setenforce 1'", 8000);
+            try {
+                Thread.sleep(700);
+            } catch (InterruptedException ignored) {
+                break;
+            }
+            state = execOutTimeout("getenforce", 5000).trim();
+            diag("restore attempt=" + (i + 1) + " enforce=" + state);
+            if (state.equals("Enforcing")) {
+                return "selinux=Enforcing (restored after " + (i + 1) + "s)";
+            }
+        }
+        return "selinux=" + state + " (enforcing restore failed)";
     }
 
     /**

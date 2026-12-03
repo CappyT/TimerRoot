@@ -82,6 +82,12 @@ final class AutoRoot {
     static final String KEY_SOFT_RESTART_BOOT = "soft_restart_boot";
     /** Boot id for which the post-restart resume already ran. */
     static final String KEY_RESUME_BOOT = "resume_after_restart_boot";
+    /**
+     * Switch SELinux back to enforcing once KernelSU is loaded.  The exploit
+     * needs permissive to plant and to late-load the module, so the previous
+     * end state stays the default.
+     */
+    static final String KEY_SELINUX_ENFORCING = "selinux_enforcing";
 
     static final int STAGE_RUNNING = 0;
     static final int STAGE_OK = 1;
@@ -503,6 +509,14 @@ final class AutoRoot {
 
     static void setSoftRestartEnabled(Context context, boolean enabled) {
         prefs(context).edit().putBoolean(KEY_SOFT_RESTART, enabled).commit();
+    }
+
+    static boolean selinuxEnforcingEnabled(Context context) {
+        return prefs(context).getBoolean(KEY_SELINUX_ENFORCING, false);
+    }
+
+    static void setSelinuxEnforcingEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_SELINUX_ENFORCING, enabled).commit();
     }
 
     /**
