@@ -48,6 +48,8 @@ public class UserService extends IUserService.Stub {
     static final String SHELL_LOG = "/data/local/tmp/timer-shell.log";
     private static final String SOFT_RESTART_LOG = "/data/local/tmp/soft_restart.log";
     private static final String CONF_DIR = "/data/local/tmp/timer-conf";
+    /** VersionCode the profiles in CONF_DIR were extracted from. */
+    private static final String CONF_STAMP = CONF_DIR + "/.stamp";
     /** Samsung-only profiles, selected when Samsung mode is enabled. */
     private static final String SAMSUNG_CONF_SUBDIR = "samsung";
     /** Profiles for "dirty" kernel builds need an extra identity check. */
@@ -264,8 +266,61 @@ public class UserService extends IUserService.Stub {
         }
     }
 
+    /**
+     * Republish the APK's profiles when the app has been updated.
+     *
+     * install() wipes and re-extracts CONF_DIR, but it only runs when the
+     * user presses Prepare or the Install channel.  An APK update that ships
+     * a profile for a new kernel therefore left the old directory in place,
+     * and the next run refused with "no kernel conf matched uname -r" on a
+     * device the app could already handle.  The stamp makes the extraction
+     * follow the app version.
+     */
+    private void ensureConfs() {
+        android.content.Context ctx = serviceContext;
+        String stamp = appVersion();
+        if (ctx == null || stamp == null) {
+            return;
+        }
+        try (FileInputStream in = new FileInputStream(CONF_STAMP)) {
+            if (stamp.equals(readAll(in).trim())) {
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        try (ZipFile zf = new ZipFile(ctx.getPackageCodePath())) {
+            int count = extractConfs(zf);
+            Log.i(TAG, "conf assets refreshed for app version " + stamp
+                    + ": " + count + " confs");
+        } catch (Throwable t) {
+            Log.w(TAG, "conf refresh failed: " + t);
+        }
+    }
+
+    /**
+     * Identity of the installed APK, or null when it cannot be read.
+     *
+     * The versionCode alone is not enough: two local builds can ship the
+     * same one, and the profiles would then never refresh. The APK file's
+     * size and mtime change on every install.
+     */
+    private String appVersion() {
+        android.content.Context ctx = serviceContext;
+        if (ctx == null) {
+            return null;
+        }
+        try {
+            long code = ctx.getPackageManager()
+                    .getPackageInfo(ctx.getPackageName(), 0).getLongVersionCode();
+            File apk = new File(ctx.getPackageCodePath());
+            return code + ":" + apk.length() + ":" + apk.lastModified();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     /** Extracts APK assets/conf/**.conf into CONF_DIR. */
-    private static int extractConfs(ZipFile zf) throws IOException {
+    private int extractConfs(ZipFile zf) throws IOException {
         File confDir = new File(CONF_DIR);
         deleteRecursively(confDir);
         //noinspection ResultOfMethodCallIgnored
@@ -297,6 +352,14 @@ public class UserService extends IUserService.Stub {
                 }
             }
             count++;
+        }
+        String stamp = appVersion();
+        if (stamp != null) {
+            try (FileOutputStream out = new FileOutputStream(CONF_STAMP)) {
+                out.write(stamp.getBytes("UTF-8"));
+            } catch (Throwable t) {
+                Log.w(TAG, "cannot write " + CONF_STAMP + ": " + t);
+            }
         }
         return count;
     }
@@ -804,6 +867,7 @@ public class UserService extends IUserService.Stub {
                             + " \"Download exploit\" (or Prepare) to update it",
                     true);
         }
+        ensureConfs();
         String conf = confArg(samsung);
         if (conf == null) {
             String message = samsung
@@ -813,7 +877,7 @@ public class UserService extends IUserService.Stub {
                             + " to use a generic profile)"
                     : "no kernel conf matched uname -r = "
                             + kernelRelease()
-                            + " (install the app or press Prepare again)";
+                            + " (the app ships no profile for this build)";
             return new ConfCheck(null, message, samsung);
         }
         return new ConfCheck(conf, null, samsung);
@@ -1266,6 +1330,10 @@ public class UserService extends IUserService.Stub {
      * reliable path: the enforcing flag stays 0 once set from u:r:ksu:s0.
      * The first su() calls can block while KSU finishes its allowlist and
      * manager setup, so every attempt is bounded and retried.
+     *
+     * When the "Enforcing after root" setting is on, the permissive phase
+     * still runs (the plant and the module init need it) and enforcing is
+     * restored at the end through the same su.
      */
     @Override
     public String keepPermissive() {
@@ -1283,6 +1351,7 @@ public class UserService extends IUserService.Stub {
             out.write(("start " + System.currentTimeMillis() + "\n").getBytes("UTF-8"));
         } catch (Throwable ignored) {
         }
+        String settled = null;
         for (int i = 0; i < 12; i++) {
             try {
                 Thread.sleep(1000);
